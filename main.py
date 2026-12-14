@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """ГСП-2: локальное формирование отчёта о численности. Python 3.10+."""
 from __future__ import annotations
-import argparse, collections, datetime as dt, re, os, tempfile, threading, queue, zipfile
+import argparse, collections, datetime as dt, re, os, tempfile, threading, queue, zipfile, csv, sys
 from pathlib import Path
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter, range_boundaries
 from lxml import etree as ET
 
-VERSION = '1.1'
+VERSION = '1.2'
 # Согласованный пробный расчёт. Спорные коды показываются в контрольном файле.
 ATTEND_CODES = set('ВВ ВМ ВМИ ВМК ВМО ДОВ ДП ДПЗ ДПО К КВМ М НБ ННВ НПВ ПМ РПВ СТН ТВМ Я'.split())
 ATTEND_STATUSES = {'явка (выполнение трудовой функции)', 'прохождение инструктажей на вахте', 'контроль сварных соединений', 'время простоя на вахте', 'прочие неявки на вахте', 'в пути', 'вне вахты повышение квалификации', 'в явке, но не на линии', 'в явке но не на линии'}
@@ -44,6 +44,44 @@ def ident(x): return clean(x).upper().replace('C','С')
 def op(x):
     s=clean(x).replace('«','"').replace('»','"').replace('–','-').replace('—','-').rstrip('*').strip()
     return {'оп "центр корпоративного обслуживания"':'ОП "ЦКО"','оп центр корпоративного обслуживания':'ОП "ЦКО"','оп цко':'ОП "ЦКО"','оп учебный центр':'ОП "Учебный центр"'}.get(key(s),s)
+# v1.2: явка распределяется по проекту, СЧ — по кадровому ОП.
+PROJECT_OP = {
+    '153': 'ОП Харасавэйское', '154': 'ОП Харасавэйское', '276': 'ОП Харасавэйское',
+    '363': 'ОП Бованенковское', '364': 'ОП Бованенковское', '313': 'ОП Бованенковское',
+    '467': 'ОП Тамбейское', '457': 'ОП Тамбейское',
+    '482': 'ОП Норильское', '533': 'ОП Норильское', '539': 'ОП Омское',
+    '442': 'ОП Усть-Луга', '427': 'ОП Амурское',
+    '186': 'ОП Новый Уренгой', '141': 'ОП Новый Уренгой',
+    '151': 'ОП Новый Уренгой', '470': 'ОП Новый Уренгой',
+}
+OTHER_PROJECTS = {'24', '34', '39'}
+
+def project_code(value):
+    s = clean(value)
+    if re.fullmatch(r'\d+(?:\.0+)?', s): return str(int(s.split('.')[0]))
+    return s
+
+def project_file():
+    return Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent / 'projects.csv'
+
+def project_mapping():
+    result = PROJECT_OP.copy(); path = project_file()
+    if path.exists():
+        with path.open(encoding='utf-8-sig', newline='') as f:
+            for row in csv.DictReader(f, delimiter=';'):
+                code = project_code(row.get('Код проекта')); unit = op(row.get('ОП отчёта'))
+                if not code or not unit: raise ValueError('В projects.csv пустой код или ОП.')
+                result[code] = unit
+    return result
+
+def project_unit(d, fallback, mapping):
+    code = project_code(d.get('project_code')); name = clean(d.get('project'))
+    if code in mapping: return mapping[code], 'По коду проекта ' + code
+    if code in OTHER_PROJECTS: return fallback, 'Прочие проекты: по ОП'
+    if not code and '0089' in name and 'новый уренгой' in key(name):
+        return 'ОП Новый Уренгой', 'По названию объекта 0089'
+    return fallback, 'Неизвестный/пустой код проекта: по ОП (проверить)'
+
 def cat(x, fallback=False):
     s=clean(x)
     if s.startswith('Вспомогательные'): return 'Вспомогательные'
@@ -68,7 +106,7 @@ def read_table(path, names):
     finally: wb.close()
 
 HR_HEADERS={'id':'Таб. номер','name':'Сотрудник','op':'Подразделение верхнего уровня (для отчетов) (Подразделения)','state':'Состояние','cat':'Должность по штатному расписанию.Подкатегория персонала','qty':'Количество'}
-DAY_HEADERS={'id':'Таб номер','name':'Сотрудник','op':'ОП','org':'Организация - работодатель','cat':'Категория ГДЛР (Группировка)','code':'Буквенный код','status':'Статус по явке','desc':'Наименование вида времени','date':'Дата'}
+DAY_HEADERS={'id':'Таб номер','name':'Сотрудник','op':'ОП','org':'Организация - работодатель','cat':'Категория ГДЛР (Группировка)','code':'Буквенный код','status':'Статус по явке','desc':'Наименование вида времени','date':'Дата','project_code':'Код проекта репозитория','project':'Репозиторий (Проект)','construction':'Репозиторий (Стройка)','object_code':'Объект строительства код'}
 
 def own(org): return key(org).replace('"','').replace('«','').replace('»','') in {'гсп-2','ооо гсп-2','гсп-2 ооо'}
 
@@ -88,7 +126,7 @@ def aggregate(hr_path, day_path, codes=ATTEND_CODES):
         target[k]=r; dates.add(clean(r['date']))
     if len(dates)!=1 or not next(iter(dates),''): raise ValueError('В ежедневной выгрузке должна быть одна отчётная дата.')
     if not hr or not day: raise ValueError('Пустая выгрузка или не найден работодатель ГСП-2.')
-    sums=collections.Counter(); rows=[]
+    sums=collections.Counter(); rows=[]; mapping=project_mapping()
     def add(h,d,external=False):
         n=[]; h=h or {}; d=d or {}; o1=op(h.get('op')); o2=op(d.get('op')); c1=cat(h.get('cat')); c2=cat(d.get('cat'),True); category=c1 or c2
         code=clean(d.get('code')).upper(); status=clean(d.get('status')); state=clean(h.get('state')); five=o1 in FIVE
@@ -107,15 +145,22 @@ def aggregate(hr_path, day_path, codes=ATTEND_CODES):
                 if previous and not present: n.append('Исключён из явки v1.1: '+reason)
                 elif not previous and present: n.append('Включён в явку v1.1: '+reason)
             if code in DISPUTED and present: n.append('Спорный код, включён по правилам расчёта')
+        if five:
+            allocation='Пятидневка: ОП из 1С'
+        elif d:
+            ao, allocation=project_unit(d,o2 or o1,mapping)
+            if present and (ao!=o2 or 'проверить' in allocation): n.append('Распределение явки: '+allocation)
+        else:
+            allocation='Нет записи в ежедневной выгрузке'
         if d and not h and not external: n.append('Не найден в 1С')
         if d and not c1: n.append('Категория по ГДЛР')
-        if h and d and o1!=o2: n.append('Разные ОП: СЧ по 1С, явка по ежедневной выгрузке')
+        if h and d and o1!=o2: n.append('Разные ОП: СЧ по 1С, явка по проекту или резервному ОП')
         if h and d and key(h.get('name'))!=key(d.get('name')): n.append('ФИО отличаются при совпадении таб. номера')
         sc=int(bool(h)); ya=int(present and not external); au=int(present and external)
         for metric,unit,c,v in [('СЧ',o1,c1,sc),('ЯЧ (сс)',ao,category,ya),('ЯЧ (АУТ)',ao,category,au)]:
             if v: sums[unit,c,metric]+=v
         if au and ao in {'ОП ЯМАЛ','ОП АТУ ЯМАЛ'}: n.append('Нет графы АУТ в шаблоне: учтён в общем итоге')
-        rows.append([clean(h.get('name') or d.get('name')),clean(h.get('id') or d.get('id')),clean(d.get('org') or 'ГСП-2'),o1,o2,category,clean(h.get('cat')),clean(d.get('cat')),state,code,status,clean(d.get('desc')),sc,ya,au,'; '.join(n),ao,h.get('_row'),d.get('_row'),reason])
+        rows.append([clean(h.get('name') or d.get('name')),clean(h.get('id') or d.get('id')),clean(d.get('org') or 'ГСП-2'),o1,o2,category,clean(h.get('cat')),clean(d.get('cat')),state,code,status,clean(d.get('desc')),sc,ya,au,'; '.join(n),ao,h.get('_row'),d.get('_row'),reason,project_code(d.get('project_code')),clean(d.get('project')),clean(d.get('construction')),clean(d.get('object_code')),allocation])
     for i,h in hr.items(): add(h,day.get(i))
     for i,d in day.items():
         if i not in hr: add(None,d)
@@ -272,7 +317,7 @@ def patch_xlsx(template,output,edits,cache):
             if info.filename=='xl/calcChain.xml': continue
             out.writestr(info,ET.tostring(changed[info.filename],encoding='UTF-8',xml_declaration=True,standalone=True) if info.filename in changed else src.read(info.filename))
 
-AUDIT_HEADERS=['ФИО','Табельный номер','Работодатель','ОП по 1С','ОП по явке','Категория для отчёта','Категория 1С','Категория ГДЛР','Состояние 1С','Код времени','Статус по явке','Расшифровка времени','СЧ','ЯЧ (сс)','ЯЧ (АУТ)','Примечание','ОП для явки','Строка 1С','Строка явки','Основание расчёта явки']
+AUDIT_HEADERS=['ФИО','Табельный номер','Работодатель','ОП по 1С','ОП по явке','Категория для отчёта','Категория 1С','Категория ГДЛР','Состояние 1С','Код времени','Статус по явке','Расшифровка времени','СЧ','ЯЧ (сс)','ЯЧ (АУТ)','Примечание','ОП для явки','Строка 1С','Строка явки','Основание расчёта явки','Код проекта','Проект','Стройка','Код объекта строительства','Основание распределения']
 def table(w,name,headers,rows,widths):
     s=w.create_sheet(name); s.append(headers)
     for row_index, row in enumerate(rows, 2):
@@ -286,9 +331,10 @@ def table(w,name,headers,rows,widths):
 
 def write_audit(path,rows,sums,comparison,exceptions,totals,date,day_date):
     w=Workbook(); w.remove(w.active)
-    table(w,'Список',AUDIT_HEADERS,rows,[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55])
-    table(w,'На проверку',AUDIT_HEADERS,[r for r in rows if r[15] and r[15]!='Пятидневка: состояние 1С'],[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55])
-    table(w,'Исключено из явки v1.1',AUDIT_HEADERS,[r for r in rows if 'Исключён из явки v1.1:' in r[15]],[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55])
+    table(w,'Список',AUDIT_HEADERS,rows,[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55,16,40,50,28,55])
+    table(w,'На проверку',AUDIT_HEADERS,[r for r in rows if r[15] and r[15]!='Пятидневка: состояние 1С'],[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55,16,40,50,28,55])
+    table(w,'Исключено из явки v1.1',AUDIT_HEADERS,[r for r in rows if 'Исключён из явки v1.1:' in r[15]],[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55,16,40,50,28,55])
+    table(w,'По объектам',AUDIT_HEADERS,[r for r in rows if (r[13] or r[14]) and (r[16]!=r[4] or 'проверить' in r[24])],[38,17,26,32,32,25,35,30,25,12,38,40,10,12,12,65,32,13,13,55,16,40,50,28,55])
     table(w,'Сравнение с отчётом',['ОП','Категория','Показатель','Было','Стало','Разница','Примечание'],comparison,[38,28,18,14,14,14,35])
     op_rows=[]
     for o in sorted({o for o,ca,m in sums}|{r[0] for r in comparison}):
@@ -296,7 +342,7 @@ def write_audit(path,rows,sums,comparison,exceptions,totals,date,day_date):
         op_rows.append([o,*[v for a,b in zip(old,new) for v in (a,b,b-a)]])
     if op_rows: op_rows.append(['ИТОГО',*[sum(r[i] for r in op_rows) for i in range(1,10)]])
     table(w,'Итоги по ОП',['ОП',*[f'{m}: {k}' for m in METRICS for k in ('было','стало','разница')]],op_rows,[40]+[19]*9)
-    table(w,'Правила',['Правило','Описание'],[['Дата отчёта',date],['Дата явочной выгрузки',day_date],['СЧ','1С: одна строка на сотрудника; ОП и категория из 1С'],['ЯЧ','Собственные силы: явка и нахождение на вахте; дорога, межвахта, обучение вне вахты и неподтверждённая явка исключаются'],['Пятидневка','Работа или Командировка по состоянию 1С'],['АУТ','Сторонний работодатель, категория из ГДЛР'],['Коды собственных сил',' '.join(sorted(OWN_ONSITE_CODES))],['Коды АУТ (без изменений)',' '.join(sorted(ATTEND_CODES))],['Спорные коды',' '.join(sorted(DISPUTED))],['ШЧ','Исходные значения по ОП сохранены; итоговые формулы пересчитаны'],['Несовпадающие ОП','СЧ по 1С, явка по ежедневной выгрузке'],['Исключения','При отсутствии графы АУТ данные включены в итог своего блока и показаны отдельно'],['Персональные данные','Не публиковать этот файл и исходные выгрузки.'],*totals],[30,105])
+    table(w,'Правила',['Правило','Описание'],[['Дата отчёта',date],['Дата явочной выгрузки',day_date],['СЧ','1С: одна строка на сотрудника; ОП и категория из 1С'],['ЯЧ','Собственные силы: явка и нахождение на вахте; дорога, межвахта, обучение вне вахты и неподтверждённая явка исключаются'],['Пятидневка','Работа или Командировка по состоянию 1С'],['АУТ','Сторонний работодатель, категория из ГДЛР'],['Коды собственных сил',' '.join(sorted(OWN_ONSITE_CODES))],['Коды АУТ (без изменений)',' '.join(sorted(ATTEND_CODES))],['Спорные коды',' '.join(sorted(DISPUTED))],['ШЧ','Исходные значения по ОП сохранены; итоговые формулы пересчитаны'],['Несовпадающие ОП','СЧ по 1С, явка по проекту; прочие и неизвестные коды по ОП с отметкой'],['Проект 276','БВУ III нитка — ОП Харасавэйское'],['Исключения','При отсутствии графы АУТ данные включены в итог своего блока и показаны отдельно'],['Персональные данные','Не публиковать этот файл и исходные выгрузки.'],*totals],[30,105])
     table(w,'Без графы в отчёте',['ОП','Категория','Показатель','Количество'],exceptions,[40,30,22,16])
     w.save(path)
 
@@ -335,6 +381,16 @@ def gui():
         ttk.Button(f,text='Обзор…',command=choose).grid(row=i,column=2,padx=(8,0))
     date=tk.StringVar(value=dt.date.today().strftime('%d.%m.%Y')); ttk.Label(f,text='Дата отчёта').grid(row=5,column=0,sticky='w',pady=8); ttk.Entry(f,textvariable=date,width=15).grid(row=5,column=1,sticky='w')
     ttk.Label(f,text='ШЧ и оформление сохраняются. Отдельно создаётся список для проверки.\nДанные обрабатываются только на вашем компьютере.',wraplength=650).grid(row=6,column=0,columnspan=3,sticky='w',pady=10)
+    def edit_projects():
+        try:
+            path=project_file()
+            if not path.exists():
+                with path.open('w',encoding='utf-8-sig',newline='') as f:
+                    writer=csv.writer(f,delimiter=';'); writer.writerow(['Код проекта','ОП отчёта']); writer.writerows(sorted(PROJECT_OP.items()))
+            if os.name=='nt': os.startfile(str(path))
+            else: messagebox.showinfo('Справочник',str(path))
+        except Exception as exc: messagebox.showerror('Справочник',str(exc))
+    ttk.Button(f,text='Справочник проектов',command=edit_projects).grid(row=5,column=2,sticky='e')
     status=tk.StringVar(value='Выберите три файла Excel.'); ttk.Label(f,textvariable=status,wraplength=660).grid(row=8,column=0,columnspan=3,sticky='w',pady=12)
     q=queue.Queue(); btn=ttk.Button(f,text='Сформировать отчёт'); btn.grid(row=7,column=0,columnspan=3,sticky='ew',ipady=8)
     def start():
