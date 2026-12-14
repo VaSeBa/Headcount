@@ -1,0 +1,16 @@
+# Не публиковать выгрузки и отчёты с персональными данными
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.tsv
+*.zip
+*.exe
+*.log
+__pycache__/
+.venv/
+build/
+dist/
+*.spec
+.env
+output/
